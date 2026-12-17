@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""Gas City RPP v0 adapter for Herdr Core."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def city_root():
+    # Pack imports may be shared by multiple cities, so prefer the city
+    # explicitly bound by Gas City over the adapter's own parent directories.
+    if city := os.environ.get("GC_CITY"):
+        root = Path(city)
+        if not root.is_absolute() or not root.is_dir() or not (root / "city.toml").is_file():
+            raise RuntimeError("GC_CITY must point to an existing city directory")
+        return root.resolve()
+    # Find the owning city for a local pack installation.
+    for parent in Path(__file__).resolve().parents:
+        if (parent / "city.toml").is_file():
+            return parent
+    raise RuntimeError(
+        "install the pack under a city root or set GC_CITY to an absolute city directory"
+    )
+
+
+CITY_LABEL = "gascity.city"
+SESSION_LABEL = "gascity.session"
+
+
+class CoreError(RuntimeError):
+    def __init__(self, error):
+        super().__init__(error["message"])
+        self.kind = (error.get("data") or {}).get("kind")
+
+
+def rpc(method, **params):
+    request = {"jsonrpc": "2.0", "id": 1, "method": "terminal." + method, "params": params}
+    reply = subprocess.run(["hc", "connect"], input=json.dumps(request) + "\n",
+                           stdout=subprocess.PIPE, text=True, check=True, timeout=70)
+    response = json.loads(reply.stdout)
+    if "error" in response:
+        raise CoreError(response["error"])
+    return response["result"]
+
+
+def optional_rpc(method, **params):
+    try:
+        return rpc(method, **params)
+    except CoreError as exc:
+        if exc.kind != "not_found":
+            raise
+        return None
+
+
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def core_name(name):
+    return "gc-" + digest(SCOPE + name)[:29]
+
+
+def lookup(name):
+    terminal = optional_rpc("get", terminal=core_name(name))
+    if terminal:
+        labels = terminal.get("labels") or {}
+        if labels.get(CITY_LABEL) == SCOPE and labels.get(SESSION_LABEL) == name:
+            return terminal
+    return None
+
+
+def remove(address, live):
+    if live:
+        optional_rpc("kill", terminal=address)
+    optional_rpc("rm", terminal=address)
+
+
+def stage(src, dst):
+    # City-root sessions can already have a projected file at its destination.
+    try:
+        if src.samefile(dst):
+            return
+    except FileNotFoundError:
+        pass
+    if src.is_dir():
+        shutil.copytree(src, dst, dirs_exist_ok=True, symlinks=True)
+    else:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+
+def start(name, config):
+    previous = lookup(name)
+    if previous and previous["state"] == "live":
+        raise RuntimeError(f"session {name} already running")
+    if previous:
+        remove(previous["address"], False)
+
+    work = Path(config.get("work_dir") or os.getcwd()).resolve()
+    overrides = config.get("env") or {}
+    env = os.environ.copy()
+    for key, value in overrides.items():
+        if value:
+            env[key] = value
+        else:
+            env.pop(key, None)
+
+    def setup(command=None, script=None):
+        argv = ["/bin/sh", script] if script else ["/bin/sh", "-c", command]
+        if subprocess.run(argv, env=env, cwd=work, stdout=sys.stderr).returncode:
+            print("herdr-core: session setup command failed", file=sys.stderr)
+
+    for command in config.get("pre_start") or []:
+        setup(command)
+    for directory in [*(config.get("pack_overlay_dirs") or []), config.get("overlay_dir")]:
+        if directory:
+            stage(Path(directory), work)
+    for entry in config.get("copy_files") or []:
+        dst = work / (entry.get("rel_dst") or "")
+        if not dst.resolve().is_relative_to(work):
+            raise RuntimeError("copy destination is outside the session work directory")
+        stage(Path(entry["src"]), dst)
+
+    # The Core's RPC accepts environment overrides but not removals. Unset
+    # explicit empty values in the child shell before running the harness.
+    unset = [key for key, value in overrides.items() if not value]
+    command = config.get("command") or 'exec "${SHELL:-/bin/sh}"'
+    wrapper = 'for key do unset "$key"; done\nunset key\n' + command
+    try:
+        terminal = rpc("run", name=core_name(name), cwd=str(work), no_parent=True,
+                       no_notify=True, env={k: v for k, v in overrides.items() if v},
+                       argv=["/bin/sh", "-c", wrapper, "sh", *unset],
+                       labels={CITY_LABEL: SCOPE, SESSION_LABEL: name,
+                               "herdr.space": "gascity-" + SCOPE, "herdr.tab": name})
+    except CoreError as exc:
+        if exc.kind == "name_taken":
+            raise RuntimeError(f"session {name} already exists") from exc
+        raise
+    address = terminal["address"]
+    try:
+        for command in config.get("session_setup") or []:
+            setup(command)
+        if config.get("session_setup_script"):
+            setup(script=config["session_setup_script"])
+        for command in config.get("session_live") or []:
+            setup(command)
+        if config.get("nudge"):
+            prefix = config.get("ready_prompt_prefix")
+            if prefix:
+                deadline = time.monotonic() + 30
+                while prefix not in screen(address, 0):
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("agent readiness prompt did not appear")
+                    time.sleep(0.25)
+            elif config.get("ready_delay_ms"):
+                time.sleep(config["ready_delay_ms"] / 1000)
+            rpc("send", terminal=address, text=config["nudge"])
+    except (Exception, KeyboardInterrupt):
+        remove(address, True)
+        raise
+
+
+def screen(address, lines):
+    result = optional_rpc("read", terminal=address, lines=lines)
+    return result["text"].rstrip() if result else ""
+
+
+def process_alive(terminal, names):
+    if not names:
+        return True
+    if not terminal.get("pid"):
+        return False
+    rows = subprocess.check_output(["ps", "-axo", "pid=,ppid=,comm="], text=True)
+    children = {}
+    root = terminal["pid"]
+    for row in rows.splitlines():
+        pid, parent, command = row.split(None, 2)
+        path = Path(command).name
+        if int(pid) == root and path in names:
+            return True
+        children.setdefault(int(parent), []).append((int(pid), path))
+    pending = list(children.get(root, ()))
+    while pending:
+        pid, command = pending.pop()
+        if command in names:
+            return True
+        pending.extend(children.get(pid, ()))
+    foreground = terminal.get("foreground") or {}
+    return foreground.get("name") in names
+
+
+def metadata(op, name, key):
+    directory = STATE / digest(name)
+    path = directory / digest(key)
+    if op == "set-meta":
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as file:
+            temp = Path(file.name)
+            try:
+                shutil.copyfileobj(sys.stdin.buffer, file)
+                file.close()
+                temp.replace(path)
+            finally:
+                temp.unlink(missing_ok=True)
+    elif op == "get-meta":
+        try:
+            with path.open("rb") as file:
+                shutil.copyfileobj(file, sys.stdout.buffer)
+        except FileNotFoundError:
+            pass
+    else:
+        path.unlink(missing_ok=True)
+
+
+def main(op, name="", *args):
+    if op == "protocol":
+        if not shutil.which("hc"):
+            raise RuntimeError("hc is not on PATH")
+        print('{"version":0,"capabilities":[]}')
+    elif op == "start":
+        start(name, json.load(sys.stdin))
+    elif op == "list-running":
+        terminals = rpc("list", labels={CITY_LABEL: SCOPE})["terminals"]
+        for terminal in terminals:
+            labels = terminal.get("labels") or {}
+            session = labels.get(SESSION_LABEL)
+            if (
+                terminal["state"] == "live"
+                and "/" not in terminal["address"]
+                and labels.get(CITY_LABEL) == SCOPE
+                and session
+                and session.startswith(name)
+            ):
+                print(session)
+    elif op in {"set-meta", "get-meta", "remove-meta"}:
+        metadata(op, name, args[0])
+    elif op in {"stop", "is-running", "attach", "process-alive", "peek", "interrupt", "nudge", "send-keys"}:
+        terminal = lookup(name)
+        live = terminal is not None and terminal["state"] == "live"
+        address = terminal["address"] if terminal else None
+        if op == "stop":
+            if terminal:
+                remove(address, live)
+            shutil.rmtree(STATE / digest(name), ignore_errors=True)
+        elif op == "is-running":
+            print(str(live).lower())
+        elif op == "attach":
+            if not live:
+                raise RuntimeError(f"session {name} is not running")
+            os.execvp("hc", ["hc", "attach", address])
+        elif op == "process-alive":
+            print(str(live and process_alive(terminal, set(sys.stdin.read().splitlines()))).lower())
+        elif op == "peek" and terminal:
+            lines = int(args[0]) if args else 0
+            text = screen(address, max(lines, 0))
+            if text:
+                print("\n".join(text.splitlines()[-lines:]) if lines > 0 else text)
+        elif op == "interrupt" and live:
+            optional_rpc("keys", terminal=address, keys=["ctrl+c"])
+        elif op == "nudge" and live:
+            optional_rpc("send", terminal=address, text=sys.stdin.read())
+        elif op == "send-keys" and live:
+            keys = ["ctrl+" + key[2:].lower() if key.startswith("C-") else key.lower() for key in args]
+            optional_rpc("keys", terminal=address, keys=keys)
+    else:
+        return 2
+    return 0
+
+
+def terminate(_signal, _frame):
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate)
+    try:
+        CITY = city_root()
+        SCOPE = hashlib.sha256(os.fsencode(CITY)).hexdigest()[:16]
+        STATE = Path(os.environ.get("GC_EXEC_STATE_DIR") or CITY / ".gc" / "herdr-core")
+        sys.exit(main(*sys.argv[1:]))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f"herdr-core: {error}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(1)

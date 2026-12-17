@@ -1,0 +1,8 @@
+[pack]
+name = "herdr-core"
+schema = 2
+
+[runtimes.herdr-core]
+command = "./assets/gc-session"
+protocol = 0
+prompt_delivery = "nudge-fallback"
