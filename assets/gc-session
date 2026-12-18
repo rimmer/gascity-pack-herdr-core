@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Gas City RPP v0 adapter for Herdr Core."""
 
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -96,12 +99,14 @@ def stage(src, dst):
         shutil.copy2(src, dst)
 
 
-def start(name, config):
+def start(name, config, before_launch=None):
     previous = lookup(name)
     if previous and previous["state"] == "live":
         raise RuntimeError(f"session {name} already running")
     if previous:
         remove(previous["address"], False)
+    if before_launch:
+        before_launch()
 
     work = Path(config.get("work_dir") or os.getcwd()).resolve()
     overrides = config.get("env") or {}
@@ -219,13 +224,150 @@ def metadata(op, name, key):
         path.unlink(missing_ok=True)
 
 
-def main(op, name="", *args):
+# SSH transports named sessions, not the controller's paths, scripts or environment.
+REMOTE_OPS = {"start", "stop", "is-running", "attach", "process-alive", "peek",
+              "interrupt", "nudge", "send-keys"}
+START_FIELDS = {"nudge", "ready_delay_ms", "ready_prompt_prefix"}
+
+
+def ssh(route, op, name, *args, config=None, capture=False):
+    argv = ["ssh", "-tt" if op == "attach" else "-T", "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=yes", "-o", "ClearAllForwardings=yes"]
+    if route.get("ssh_config"):
+        argv.extend(["-F", route["ssh_config"]])
+    argv.extend(["--", route["host"], shlex.join([op, name, *args])])
+    if op == "stop":
+        return subprocess.run(argv, stdin=subprocess.DEVNULL)
+    if op not in {"start", "is-running"}:
+        os.execvp("ssh", argv)
+    request = {}
+    if config is not None:
+        request["config"] = {k: v for k, v in config.items() if k in START_FIELDS}
+    if route.get("context_command"):
+        request["context"] = json.loads(subprocess.check_output(
+            [*route["context_command"], op], stdin=subprocess.DEVNULL))
+    if op == "start":
+        marker = requested(name)
+        marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        marker.touch(mode=0o600)
+    return subprocess.run(argv, input=json.dumps(request).encode(),
+                          stdout=subprocess.PIPE if capture else None)
+
+
+def route_session(op, name, args, routes):
+    # A template with a generated handle must not silently start on this host.
+    config = json.load(sys.stdin) if op == "start" else None
+    if config is not None:
+        template = (config.get("env") or {}).get("GC_TEMPLATE")
+        for handle, route in routes.items():
+            if route.get("template") and (route["template"] == template) != (handle == name):
+                raise RuntimeError(f"session name and template must match for SSH route {handle}")
+
+    # Keep metadata on the controller. A patrol must not wake idle hosts.
+    if op == "list-running":
+        local(op, name, *args)
+        for handle, route in routes.items():
+            if handle.startswith(name) and requested(handle).exists():
+                result = ssh(route, "is-running", handle, capture=True)
+                if result.returncode == 0 and result.stdout.strip() == b"true":
+                    print(handle)
+        return 0
+    if name not in routes or op not in REMOTE_OPS:
+        return local(op, name, *args, config=config)
+
+    marker = requested(name)
+    if op == "is-running" and not marker.exists():
+        print("false")
+        return 0
+    if op == "stop":
+        if marker.exists():
+            result = ssh(routes[name], op, name)
+            if result.returncode:
+                return result.returncode
+            marker.unlink(missing_ok=True)
+        shutil.rmtree(STATE / digest(name), ignore_errors=True)
+        return 0
+    return ssh(routes[name], op, name, *args, config=config).returncode
+
+
+def requested(name):
+    return CITY / ".gc" / "herdr-core" / ("ssh-" + digest(name))
+
+
+def core_running():
+    # An explicit socket opts into lazy startup. Otherwise use the existing Core.
+    if not os.environ.get("HC_SOCKET"):
+        return True
+    with socket.socket(socket.AF_UNIX) as client:
+        try:
+            client.connect(os.environ["HC_SOCKET"])
+        except (FileNotFoundError, ConnectionRefusedError):
+            return False
+    return True
+
+
+def hook(op, context=None):
+    if path := os.environ.get("GC_HERDR_SSH_HOOK"):
+        subprocess.run([path, op], input=json.dumps(context).encode(),
+                       stdout=sys.stderr, check=True)
+
+
+def serve(name, command):
+    # The *server* binds this SSH key to one handle and one launch command.
+    fields = shlex.split(os.environ.get("SSH_ORIGINAL_COMMAND", ""))
+    if len(fields) < 2 or fields[0] not in REMOTE_OPS or fields[1] != name:
+        raise RuntimeError("invalid SSH runtime request")
+    op, _, *args = fields
+    if op not in {"start", "stop", "is-running"}:
+        return local(op, name, *args)
+
+    request = json.load(sys.stdin) if op != "stop" else {}
+    if not isinstance(request, dict):
+        raise RuntimeError("invalid SSH runtime payload")
+    context = request.get("context")
+    # Keep status/stop from clearing session context before launch completes.
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (STATE / (digest(name) + ".lock")).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        running = core_running()
+        if op == "start":
+            config = request["config"]
+            if not isinstance(config, dict) or config.keys() - START_FIELDS:
+                raise RuntimeError("invalid SSH start configuration")
+            if not running:
+                subprocess.run(["hc", "server", "start"], stdout=sys.stderr, check=True)
+            start(name, dict(config, command=command), before_launch=lambda: hook("start", context))
+        elif op == "is-running":
+            terminal = lookup(name) if running else None
+            live = terminal is not None and terminal["state"] == "live"
+            if live:
+                hook("is-running", context)
+            else:
+                hook("stop")
+            print(str(live).lower())
+        else:
+            if running:
+                local("stop", name)
+            hook("stop")
+    return 0
+
+
+def main(op, *args):
+    if op == "serve":
+        return serve(*args)
+    path = CITY / ".gc" / "herdr-ssh.json"
+    if path.is_file():
+        return route_session(op, args[0] if args else "", args[1:], json.loads(path.read_text()))
+    return local(op, *args)
+
+
+def local(op, name="", *args, config=None):
     if op == "protocol":
         if not shutil.which("hc"):
             raise RuntimeError("hc is not on PATH")
         print('{"version":0,"capabilities":[]}')
     elif op == "start":
-        start(name, json.load(sys.stdin))
+        start(name, json.load(sys.stdin) if config is None else config)
     elif op == "list-running":
         terminals = rpc("list", labels={CITY_LABEL: SCOPE})["terminals"]
         for terminal in terminals:
@@ -285,7 +427,7 @@ if __name__ == "__main__":
         SCOPE = hashlib.sha256(os.fsencode(CITY)).hexdigest()[:16]
         STATE = Path(os.environ.get("GC_EXEC_STATE_DIR") or CITY / ".gc" / "herdr-core")
         sys.exit(main(*sys.argv[1:]))
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError) as error:
         print(f"herdr-core: {error}", file=sys.stderr)
         sys.exit(1)
     except KeyboardInterrupt:
