@@ -247,9 +247,7 @@ def ssh(route, op, name, *args, config=None, capture=False):
         request["context"] = json.loads(subprocess.check_output(
             [*route["context_command"], op], stdin=subprocess.DEVNULL))
     if op == "start":
-        marker = requested(name)
-        marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        marker.touch(mode=0o600)
+        requested(name).touch(mode=0o600)
     return subprocess.run(argv, input=json.dumps(request).encode(),
                           stdout=subprocess.PIPE if capture else None)
 
@@ -279,7 +277,16 @@ def route_session(op, name, args, routes):
     if op == "is-running" and not marker.exists():
         print("false")
         return 0
-    if op == "stop":
+    if op not in {"start", "stop"}:
+        return ssh(routes[name], op, name, *args).returncode
+
+    # A stop reply may arrive after the remote lock has been released. Keep
+    # discovery state and the SSH round trip ordered across controller processes.
+    marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with marker.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if op == "start":
+            return ssh(routes[name], op, name, config=config).returncode
         if marker.exists():
             result = ssh(routes[name], op, name)
             if result.returncode:
@@ -287,7 +294,6 @@ def route_session(op, name, args, routes):
             marker.unlink(missing_ok=True)
         shutil.rmtree(STATE / digest(name), ignore_errors=True)
         return 0
-    return ssh(routes[name], op, name, *args, config=config).returncode
 
 
 def requested(name):
